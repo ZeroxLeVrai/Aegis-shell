@@ -90,18 +90,31 @@ fn default_wallpaper() -> WallpaperConfig {
 fn default_wallpaper_url() -> String {
     "https://picsum.photos/1920/1080".to_string()
 }
-fn default_cache_dir() -> PathBuf {
-    dirs::cache_dir()
+fn config_dir() -> PathBuf {
+    if let Some(path) = std::env::var_os("XDG_CONFIG_HOME").filter(|path| !path.is_empty()) {
+        return PathBuf::from(path);
+    }
+    std::env::var_os("HOME")
+        .map(|home| PathBuf::from(home).join(".config"))
         .unwrap_or_else(|| PathBuf::from("/tmp"))
-        .join("aegis-shell")
+}
+
+fn cache_dir() -> PathBuf {
+    if let Some(path) = std::env::var_os("XDG_CACHE_HOME").filter(|path| !path.is_empty()) {
+        return PathBuf::from(path);
+    }
+    std::env::var_os("HOME")
+        .map(|home| PathBuf::from(home).join(".cache"))
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+}
+
+fn default_cache_dir() -> PathBuf {
+    cache_dir().join("aegis-shell")
 }
 
 impl Config {
     pub fn path() -> PathBuf {
-        dirs::config_dir()
-            .unwrap_or_else(|| PathBuf::from("/tmp"))
-            .join("aegis-shell")
-            .join("config.toml")
+        config_dir().join("aegis-shell").join("config.toml")
     }
 
     pub fn load() -> Result<Self> {

@@ -4,6 +4,7 @@
 //! directly in Rust. No HTML, JavaScript or GUI toolkit is involved.
 
 use crate::config::{BarPosition, Config};
+use crate::hardware::HardwareProfile;
 use crate::render::{Renderer, Rgba};
 use crate::wallpaper::WallpaperManager;
 use chrono::{Local, Timelike};
@@ -122,6 +123,7 @@ impl Rect {
 pub struct Ui {
     pub config: Config,
     renderer: Renderer,
+    profile: HardwareProfile,
     pub menu: Menu,
     pub selected: usize,
     pub quit: bool,
@@ -132,12 +134,17 @@ pub struct Ui {
 
 impl Ui {
     pub fn new(config: Config) -> Self {
+        Self::with_profile(config, HardwareProfile::detect())
+    }
+
+    pub fn with_profile(config: Config, profile: HardwareProfile) -> Self {
         let height = config.bar_height;
         let renderer = Renderer::new(1920, height);
         let last_second = Local::now().second();
         Self {
             config,
             renderer,
+            profile,
             menu: Menu::Closed,
             selected: 0,
             quit: false,
@@ -147,12 +154,29 @@ impl Ui {
         }
     }
 
+    pub fn profile(&self) -> HardwareProfile {
+        self.profile
+    }
+
     pub fn renderer(&self) -> &Renderer {
         &self.renderer
     }
 
     pub fn bar_height(&self) -> u32 {
-        self.config.bar_height.max(32)
+        let configured = self.config.bar_height.max(32);
+        if self.profile == HardwareProfile::Eco {
+            configured.min(40)
+        } else {
+            configured
+        }
+    }
+
+    pub fn panel_width(&self) -> f32 {
+        if self.profile == HardwareProfile::Eco {
+            360.0
+        } else {
+            PANEL_WIDTH
+        }
     }
 
     pub fn menu_is_open(&self) -> bool {
@@ -247,7 +271,7 @@ impl Ui {
         Rect {
             x: BUTTON_MARGIN,
             y,
-            w: PANEL_WIDTH.min(bar.w - BUTTON_MARGIN * 2.0),
+            w: self.panel_width().min(bar.w - BUTTON_MARGIN * 2.0),
             h: height,
         }
     }
@@ -578,7 +602,11 @@ impl Ui {
             bar.w,
             bar.h,
             0xA641_5E11,
-            55,
+            if self.profile == HardwareProfile::Eco {
+                24
+            } else {
+                55
+            },
             Rgba::new(170, 195, 255, 255),
         );
         self.renderer.fill_rect(
@@ -785,7 +813,11 @@ impl Ui {
                 Menu::Launcher => 0xA11_1A35,
                 _ => 0xB22_2B47,
             },
-            42,
+            if self.profile == HardwareProfile::Eco {
+                18
+            } else {
+                42
+            },
             Rgba::new(170, 195, 255, 255),
         );
 
@@ -1020,9 +1052,13 @@ mod tests {
         }
     }
 
+    fn test_ui(position: BarPosition) -> Ui {
+        Ui::with_profile(test_config(position), HardwareProfile::Balanced)
+    }
+
     #[test]
     fn launcher_keyboard_navigation() {
-        let mut ui = Ui::new(test_config(BarPosition::Top));
+        let mut ui = test_ui(BarPosition::Top);
         ui.sync_surface_size(1200);
         ui.open_menu(Menu::Launcher);
         assert_eq!(ui.menu_item_count(), LAUNCHER_ITEMS.len());
@@ -1034,7 +1070,7 @@ mod tests {
 
     #[test]
     fn bottom_panel_is_above_bar() {
-        let mut ui = Ui::new(test_config(BarPosition::Bottom));
+        let mut ui = test_ui(BarPosition::Bottom);
         ui.open_menu(Menu::Launcher);
         ui.sync_surface_size(1200);
         let panel = ui.panel_rect();
@@ -1043,9 +1079,21 @@ mod tests {
     }
 
     #[test]
+    fn eco_profile_reduces_surface_dimensions() {
+        let mut config = test_config(BarPosition::Top);
+        config.bar_height = 48;
+        let eco = Ui::with_profile(config.clone(), HardwareProfile::Eco);
+        let balanced = Ui::with_profile(config, HardwareProfile::Balanced);
+        assert_eq!(eco.bar_height(), 40);
+        assert_eq!(balanced.bar_height(), 48);
+        assert_eq!(eco.panel_width(), 360.0);
+        assert_eq!(balanced.panel_width(), PANEL_WIDTH);
+    }
+
+    #[test]
     fn render_smoke_top_and_bottom() {
         for position in [BarPosition::Top, BarPosition::Bottom] {
-            let mut ui = Ui::new(test_config(position));
+            let mut ui = test_ui(position);
             ui.sync_surface_size(1200);
             ui.render();
             ui.open_menu(Menu::Launcher);

@@ -1,7 +1,7 @@
 use fontdue::{Font, FontSettings, Metrics};
 use std::collections::HashMap;
 use std::io::{self, Write};
-use tiny_skia::{Color, Paint, PathBuilder, Pixmap, PremultipliedColorU8, Transform};
+use tiny_skia::{Color, Paint, PathBuilder, Pixmap, Transform};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rgba {
@@ -299,21 +299,14 @@ fn blend_glyph(
             let source_r = color.r as u32 * source_alpha / 255;
             let source_g = color.g as u32 * source_alpha / 255;
             let source_b = color.b as u32 * source_alpha / 255;
-            let index = py as u32 * surface_width + px as u32;
-            let destination = pixmap.pixels()[index as usize];
+            let index = ((py as u32 * surface_width + px as u32) * 4) as usize;
+            let pixels = pixmap.data_mut();
             let inverse = 255 - source_alpha;
-            let out_a = source_alpha + destination.alpha() as u32 * inverse / 255;
-            let out_r = source_r + destination.red() as u32 * inverse / 255;
-            let out_g = source_g + destination.green() as u32 * inverse / 255;
-            let out_b = source_b + destination.blue() as u32 * inverse / 255;
-            if let Some(pixel) = PremultipliedColorU8::from_rgba(
-                out_r.min(255) as u8,
-                out_g.min(255) as u8,
-                out_b.min(255) as u8,
-                out_a.min(255) as u8,
-            ) {
-                pixmap.pixels_mut()[index as usize] = pixel;
-            }
+            let out_a = (source_alpha + pixels[index + 3] as u32 * inverse / 255).min(255);
+            let out_r = (source_r + pixels[index] as u32 * inverse / 255).min(out_a) as u8;
+            let out_g = (source_g + pixels[index + 1] as u32 * inverse / 255).min(out_a) as u8;
+            let out_b = (source_b + pixels[index + 2] as u32 * inverse / 255).min(out_a) as u8;
+            pixels[index..index + 4].copy_from_slice(&[out_r, out_g, out_b, out_a as u8]);
         }
     }
 }

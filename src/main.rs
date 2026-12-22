@@ -4,6 +4,8 @@
 //! Uses pure Wayland layer-shell protocol with CPU-based software rendering.
 
 mod config;
+mod hardware;
+mod logging;
 mod render;
 mod shell;
 mod ui;
@@ -12,7 +14,7 @@ mod wallpaper;
 use anyhow::Result;
 
 fn main() -> Result<()> {
-    env_logger::init();
+    logging::init();
 
     log::info!("Starting Aegis-shell...");
 
