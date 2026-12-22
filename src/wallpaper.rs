@@ -54,19 +54,61 @@ impl WallpaperManager {
     }
 
     fn download_to(&self, destination: &PathBuf) -> Result<()> {
-        let client = reqwest::blocking::Client::builder()
-            .timeout(std::time::Duration::from_secs(15))
-            .build()
-            .context("failed to build HTTP client")?;
-        let response = client
-            .get(&self.config.download_url)
-            .send()
-            .and_then(|response| response.error_for_status())
-            .context("failed to download wallpaper")?;
-        let bytes = response.bytes().context("failed to read wallpaper")?;
-        std::fs::write(destination, &bytes).context("failed to save wallpaper")?;
-        log::info!("wallpaper saved: {:?} ({} bytes)", destination, bytes.len());
-        Ok(())
+        let url = &self.config.download_url;
+        let mut errors = Vec::new();
+
+        match Command::new("curl")
+            .args([
+                "--silent",
+                "--show-error",
+                "--location",
+                "--fail",
+                "--max-time",
+                "15",
+            ])
+            .arg("--output")
+            .arg(destination)
+            .arg(url)
+            .output()
+        {
+            Ok(output) if output.status.success() => {
+                let size = std::fs::metadata(destination)
+                    .map(|metadata| metadata.len())
+                    .unwrap_or(0);
+                log::info!("wallpaper saved: {:?} ({} bytes)", destination, size);
+                return Ok(());
+            }
+            Ok(output) => errors.push(format!(
+                "curl: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            )),
+            Err(error) => errors.push(format!("curl: {error}")),
+        }
+
+        match Command::new("wget")
+            .arg("--quiet")
+            .arg("--timeout=15")
+            .arg("-O")
+            .arg(destination)
+            .arg(url)
+            .output()
+        {
+            Ok(output) if output.status.success() => {
+                let size = std::fs::metadata(destination)
+                    .map(|metadata| metadata.len())
+                    .unwrap_or(0);
+                log::info!("wallpaper saved: {:?} ({} bytes)", destination, size);
+                return Ok(());
+            }
+            Ok(output) => errors.push(format!(
+                "wget: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            )),
+            Err(error) => errors.push(format!("wget: {error}")),
+        }
+
+        let _ = std::fs::remove_file(destination);
+        anyhow::bail!("wallpaper download failed: {}", errors.join("; "))
     }
 
     fn is_recent(&self, path: &PathBuf) -> bool {

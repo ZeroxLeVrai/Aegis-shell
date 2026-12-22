@@ -6,13 +6,14 @@
 
 use anyhow::{Context, Result};
 use std::io::{BufWriter, Write};
-use std::os::unix::io::AsFd;
+use std::os::unix::io::{AsFd, AsRawFd};
+use std::time::Duration;
 
 use wayland_client::{
     delegate_noop,
     protocol::{
-        wl_buffer, wl_callback, wl_compositor, wl_keyboard, wl_pointer, wl_region, wl_registry,
-        wl_seat, wl_shm, wl_shm_pool, wl_surface,
+        wl_buffer, wl_compositor, wl_keyboard, wl_pointer, wl_region, wl_registry, wl_seat, wl_shm,
+        wl_shm_pool, wl_surface,
     },
     Connection, Dispatch, Proxy, QueueHandle, WEnum,
 };
@@ -39,7 +40,6 @@ pub struct Shell {
     keyboard: Option<wl_keyboard::WlKeyboard>,
     buffer: Option<wl_buffer::WlBuffer>,
     retired_buffers: Vec<wl_buffer::WlBuffer>,
-    frame_callback: Option<wl_callback::WlCallback>,
     configured: bool,
     configured_width: u32,
     configured_height: u32,
@@ -47,10 +47,34 @@ pub struct Shell {
     pointer_y: f64,
 }
 
+fn create_shm_file(size: usize) -> Result<std::fs::File> {
+    let directory = if std::path::Path::new("/dev/shm").is_dir() {
+        std::path::PathBuf::from("/dev/shm")
+    } else {
+        std::env::temp_dir()
+    };
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let path = directory.join(format!("aegis-shell-{}-{unique}", std::process::id()));
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .context("failed to create shared memory file")?;
+    std::fs::remove_file(&path).context("failed to detach shared memory file")?;
+    file.set_len(size as u64)?;
+    Ok(file)
+}
+
 impl Shell {
     pub fn new(config: Config) -> Result<Self> {
+        let ui = Ui::new(config);
+        log::info!("hardware profile: {:?}", ui.profile());
         Ok(Self {
-            ui: Ui::new(config),
+            ui,
             running: true,
             compositor: None,
             layer_shell: None,
@@ -63,7 +87,6 @@ impl Shell {
             keyboard: None,
             buffer: None,
             retired_buffers: Vec::new(),
-            frame_callback: None,
             configured: false,
             configured_width: 1920,
             configured_height: 40,
@@ -103,7 +126,36 @@ impl Shell {
         }
 
         while self.running && !self.ui.quit {
-            event_queue.blocking_dispatch(self)?;
+            event_queue.dispatch_pending(self)?;
+            event_queue.flush()?;
+            if self.ui.tick() {
+                self.render_frame(&qh);
+                event_queue.flush()?;
+            }
+            if !self.running || self.ui.quit {
+                break;
+            }
+            let timeout_ms = self.ui.profile().poll_timeout_ms();
+            let Some(guard) = event_queue.prepare_read() else {
+                std::thread::sleep(Duration::from_millis(timeout_ms as u64));
+                continue;
+            };
+            let mut poll_fd = libc::pollfd {
+                fd: guard.connection_fd().as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let result = unsafe { libc::poll(&mut poll_fd, 1, timeout_ms) };
+            if result < 0 {
+                let error = std::io::Error::last_os_error();
+                if error.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(error.into());
+            }
+            if result > 0 {
+                guard.read()?;
+            }
         }
         Ok(())
     }
@@ -205,7 +257,7 @@ impl Shell {
             .checked_mul(height as usize)
             .and_then(|pixels| pixels.checked_mul(4))
             .context("shell surface is too large")?;
-        let mut file = tempfile::tempfile().context("failed to create shared memory file")?;
+        let mut file = create_shm_file(size)?;
         file.set_len(size as u64)?;
         {
             let mut writer = BufWriter::new(&mut file);
@@ -227,14 +279,6 @@ impl Shell {
         Ok(buffer)
     }
 
-    fn request_frame_callback(&mut self, qh: &QueueHandle<Self>) {
-        if self.frame_callback.is_none() {
-            if let Some(surface) = self.surface.clone() {
-                self.frame_callback = Some(surface.frame(qh, ()));
-            }
-        }
-    }
-
     fn render_frame(&mut self, qh: &QueueHandle<Self>) {
         if !self.configured {
             return;
@@ -253,11 +297,11 @@ impl Shell {
             if let Some(previous) = self.buffer.replace(buffer) {
                 self.retired_buffers.push(previous);
             }
-            while self.retired_buffers.len() > 8 {
+            let max_retired = self.ui.profile().max_retired_buffers();
+            while self.retired_buffers.len() > max_retired {
                 let old = self.retired_buffers.remove(0);
                 old.destroy();
             }
-            self.request_frame_callback(qh);
             Ok(())
         })();
         if let Err(error) = result {
@@ -430,26 +474,6 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Shell {
             state.ui.handle_key(key);
             if !state.ui.quit {
                 state.render_frame(qh);
-            }
-        }
-    }
-}
-
-impl Dispatch<wl_callback::WlCallback, ()> for Shell {
-    fn event(
-        state: &mut Self,
-        _: &wl_callback::WlCallback,
-        event: wl_callback::Event,
-        _: &(),
-        _: &Connection,
-        qh: &QueueHandle<Self>,
-    ) {
-        if let wl_callback::Event::Done { .. } = event {
-            state.frame_callback = None;
-            if state.ui.tick() {
-                state.render_frame(qh);
-            } else {
-                state.request_frame_callback(qh);
             }
         }
     }

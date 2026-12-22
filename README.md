@@ -22,7 +22,7 @@ Designed for old or weak hardware with a target of **under 60 MB RAM**.
 - wayland-client and wlr-layer-shell for Niri
 - tiny-skia software rendering
 - fontdue with the embedded IBM Plex Mono font
-- reqwest with rustls for wallpaper downloads
+- Wallpaper downloads through `curl` or `wget`, with a small local cache
 - serde and toml for configuration
 
 ## Building
@@ -55,6 +55,8 @@ Keep the process alive for memory measurement:
 ```bash
 ./target/release/aegis-shell --demo-loop
 ```
+
+Set `AEGIS_LOG=debug` for verbose logging, or `AEGIS_LOG=error` for quiet operation.
 
 ## Controls
 
@@ -93,11 +95,27 @@ download_enabled = true
 download_url = "https://picsum.photos/1920/1080"
 ```
 
+## AMD A6-7310 / R4 (2015)
+
+Aegis-shell automatically selects an **Eco** profile for Kaveri/A6-7310 systems,
+systems with at most two CPUs, or systems with less than 4 GB RAM.
+
+The Eco profile:
+
+- Caps the bar at 40 px and dropdowns at 360 px wide
+- Reduces the number of stars and retired Wayland buffers
+- Sleeps for one second between clock updates instead of waking continuously
+- Uses CPU rendering only; no GPU acceleration is required
+
+Override detection with `AEGIS_PROFILE=eco` or `AEGIS_PROFILE=balanced`.
+Wallpaper downloads use `curl` or `wget`; displaying them uses `swww` when installed.
+
 ## Verification
 
-- `cargo test`: navigation, bottom-bar layout and rendering smoke tests pass.
+- `cargo test`: 5 tests pass (navigation, layouts, rendering and Eco profile).
 - `cargo build --release`: clean build.
-- Release demo memory measurement: approximately **8.8 MB RSS**, **10.4 MB peak**.
+- Release demo memory measurement: approximately **7.7 MB RSS**, **9.4 MB peak**
+- Release binary: approximately **1.5 MB**
 - Demo images were inspected for the bar, launcher and settings menu.
 
 A live Niri session is still required to validate compositor-specific behavior.
