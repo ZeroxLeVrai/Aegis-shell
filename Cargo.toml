@@ -10,8 +10,15 @@ name = "aegis-shell"
 path = "src/main.rs"
 
 [dependencies]
-# Lightweight software rendering (CPU only, no GPU required)
+# Wayland layer-shell and input, optimized for Niri
+wayland-client = "0.31"
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+
+# Lightweight software rendering and embedded font (CPU only, no GPU required)
 tiny-skia = "0.11"
+fontdue = "0.9"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+tempfile = "3"
 
 # Configuration
 serde = { version = "1", features = ["derive"] }

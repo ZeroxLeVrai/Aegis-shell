@@ -6,8 +6,8 @@
 mod config;
 mod render;
 mod shell;
+mod ui;
 mod wallpaper;
-mod widgets;
 
 use anyhow::Result;
 
@@ -20,12 +20,17 @@ fn main() -> Result<()> {
     let config = config::Config::load()?;
     log::info!("Configuration loaded: {:?}", config);
 
-    // Check for demo-loop flag (used for memory testing)
+    // Check for demo flags (used for rendering tests and memory measurement)
     let demo_loop = std::env::args().any(|arg| arg == "--demo-loop");
+    let force_demo = demo_loop || std::env::args().any(|arg| arg == "--demo");
 
-    // Initialize the Wayland shell
+    // Initialize the shell
     let mut shell = shell::Shell::new(config)?;
-    shell.run()?;
+    if force_demo {
+        shell.run_demo()?;
+    } else {
+        shell.run()?;
+    }
 
     if demo_loop {
         log::info!("Demo loop mode: keeping process alive for memory measurement");

@@ -1,8 +1,9 @@
-//! Wallpaper management - download and cache wallpapers from the internet.
-//! Designed for minimal memory footprint.
+//! Wallpaper download and cache management with a small memory footprint.
 
 use anyhow::{Context, Result};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::config::WallpaperConfig;
 
@@ -12,83 +13,105 @@ pub struct WallpaperManager {
 
 impl WallpaperManager {
     pub fn new(config: WallpaperConfig) -> Self {
-        WallpaperManager { config }
+        Self { config }
     }
 
-    /// Get the current wallpaper path, downloading if needed
     pub fn get_wallpaper(&self) -> Result<PathBuf> {
-        // If a local path is configured, use it
-        if let Some(ref path) = self.config.path {
+        if let Some(path) = &self.config.path {
             if path.exists() {
                 return Ok(path.clone());
             }
         }
 
-        // Ensure cache directory exists
         std::fs::create_dir_all(&self.config.cache_dir)
-            .context("Failed to create wallpaper cache directory")?;
-
-        let cache_file = self.config.cache_dir.join("wallpaper.jpg");
-
-        // If cached wallpaper exists and is recent (< 24h), use it
-        if cache_file.exists() {
-            if let Ok(metadata) = std::fs::metadata(&cache_file) {
-                if let Ok(modified) = metadata.modified() {
-                    if let Ok(age) = modified.elapsed() {
-                        if age.as_secs() < 86400 {
-                            log::info!("Using cached wallpaper: {:?}", cache_file);
-                            return Ok(cache_file);
-                        }
-                    }
-                }
-            }
+            .context("failed to create wallpaper cache directory")?;
+        let cached = self.config.cache_dir.join("wallpaper.jpg");
+        if cached.exists() && self.is_recent(&cached) {
+            return Ok(cached);
         }
-
-        // Download new wallpaper if enabled
         if self.config.download_enabled {
-            log::info!("Downloading wallpaper from: {}", self.config.download_url);
-            self.download_wallpaper(&cache_file)?;
-            Ok(cache_file)
-        } else {
-            // Return cached one even if old, or default
-            if cache_file.exists() {
-                Ok(cache_file)
-            } else {
-                anyhow::bail!("No wallpaper available and downloads are disabled")
-            }
+            return self.download_now();
         }
+        if cached.exists() {
+            return Ok(cached);
+        }
+        anyhow::bail!("no wallpaper available and downloads are disabled")
     }
 
-    fn download_wallpaper(&self, dest: &PathBuf) -> Result<()> {
-        let client = reqwest::blocking::Client::builder()
-            .timeout(std::time::Duration::from_secs(30))
-            .build()
-            .context("Failed to build HTTP client")?;
+    pub fn download_now(&self) -> Result<PathBuf> {
+        std::fs::create_dir_all(&self.config.cache_dir)
+            .context("failed to create wallpaper cache directory")?;
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        let destination = self
+            .config
+            .cache_dir
+            .join(format!("wallpaper-{timestamp}.jpg"));
+        self.download_to(&destination)?;
+        Ok(destination)
+    }
 
+    fn download_to(&self, destination: &PathBuf) -> Result<()> {
+        let client = reqwest::blocking::Client::builder()
+            .timeout(std::time::Duration::from_secs(15))
+            .build()
+            .context("failed to build HTTP client")?;
         let response = client
             .get(&self.config.download_url)
             .send()
-            .context("Failed to download wallpaper")?;
-
-        let bytes = response.bytes().context("Failed to read wallpaper data")?;
-        std::fs::write(dest, &bytes).context("Failed to save wallpaper")?;
-
-        log::info!("Wallpaper saved: {:?} ({} bytes)", dest, bytes.len());
+            .and_then(|response| response.error_for_status())
+            .context("failed to download wallpaper")?;
+        let bytes = response.bytes().context("failed to read wallpaper")?;
+        std::fs::write(destination, &bytes).context("failed to save wallpaper")?;
+        log::info!("wallpaper saved: {:?} ({} bytes)", destination, bytes.len());
         Ok(())
     }
 
-    /// List available wallpapers in the cache
-    #[allow(dead_code)]
-    pub fn list_cached(&self) -> Vec<PathBuf> {
+    fn is_recent(&self, path: &PathBuf) -> bool {
+        std::fs::metadata(path)
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .map(|age| age.as_secs() < 86_400)
+            .unwrap_or(false)
+    }
+
+    pub fn apply_with_swww(path: &Path) -> Result<()> {
+        let output = Command::new("swww")
+            .arg("img")
+            .arg(path)
+            .output()
+            .context("swww is required to display the wallpaper")?;
+        if !output.status.success() {
+            let error = String::from_utf8_lossy(&output.stderr);
+            anyhow::bail!("swww failed: {}", error.trim());
+        }
+        Ok(())
+    }
+
+    pub fn list_cached_public(&self) -> Vec<PathBuf> {
         let mut wallpapers = Vec::new();
         if let Ok(entries) = std::fs::read_dir(&self.config.cache_dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
-                if path.extension().map(|e| e == "jpg" || e == "png").unwrap_or(false) {
+                let is_image = path
+                    .extension()
+                    .and_then(|extension| extension.to_str())
+                    .map(|extension| {
+                        matches!(
+                            extension.to_ascii_lowercase().as_str(),
+                            "jpg" | "jpeg" | "png"
+                        )
+                    })
+                    .unwrap_or(false);
+                if is_image {
                     wallpapers.push(path);
                 }
             }
         }
+        wallpapers.sort();
         wallpapers
     }
 }

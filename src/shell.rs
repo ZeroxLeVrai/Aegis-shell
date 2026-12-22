@@ -1,160 +1,483 @@
-//! Wayland layer-shell integration for Niri compositor.
-//! Creates a barrier-free overlay surface for the shell UI.
+//! Wayland layer-shell integration for Niri.
 //!
-//! This is a simplified implementation focusing on low memory footprint.
-//! Full layer-shell protocol handling would require additional event loops.
+//! The shell uses one layer surface whose height grows when a dropdown is
+//! open. The rest of the surface remains transparent and click-through via
+//! an input region, keeping Niri window management intact.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
+use std::io::{BufWriter, Write};
+use std::os::unix::io::AsFd;
 
-use crate::config::{Config, WidgetPosition};
-use crate::render::{Renderer, Rgba};
+use wayland_client::{
+    delegate_noop,
+    protocol::{
+        wl_buffer, wl_callback, wl_compositor, wl_keyboard, wl_pointer, wl_region, wl_registry,
+        wl_seat, wl_shm, wl_shm_pool, wl_surface,
+    },
+    Connection, Dispatch, Proxy, QueueHandle, WEnum,
+};
+use wayland_protocols_wlr::layer_shell::v1::client::{
+    zwlr_layer_shell_v1::{self, ZwlrLayerShellV1},
+    zwlr_layer_surface_v1::{self, Anchor, KeyboardInteractivity, ZwlrLayerSurfaceV1},
+};
+
+use crate::config::{BarPosition, Config};
+use crate::ui::{Menu, Ui};
 use crate::wallpaper::WallpaperManager;
-use crate::widgets::{clock::ClockWidget, launcher::LauncherWidget, Widget};
 
-/// Main shell struct
 pub struct Shell {
-    config: Config,
-    renderer: Renderer,
-    wallpaper_mgr: WallpaperManager,
-    widgets: Vec<Box<dyn Widget>>,
+    pub ui: Ui,
+    running: bool,
+    compositor: Option<wl_compositor::WlCompositor>,
+    layer_shell: Option<ZwlrLayerShellV1>,
+    layer_shell_version: u32,
+    shm: Option<wl_shm::WlShm>,
+    seat: Option<wl_seat::WlSeat>,
+    surface: Option<wl_surface::WlSurface>,
+    layer_surface: Option<ZwlrLayerSurfaceV1>,
+    pointer: Option<wl_pointer::WlPointer>,
+    keyboard: Option<wl_keyboard::WlKeyboard>,
+    buffer: Option<wl_buffer::WlBuffer>,
+    retired_buffers: Vec<wl_buffer::WlBuffer>,
+    frame_callback: Option<wl_callback::WlCallback>,
+    configured: bool,
+    configured_width: u32,
+    configured_height: u32,
+    pointer_x: f64,
+    pointer_y: f64,
 }
 
 impl Shell {
     pub fn new(config: Config) -> Result<Self> {
-        let bar_height = config.bar_height;
-        let renderer = Renderer::new(1920, bar_height);
-
-        let wallpaper_mgr = WallpaperManager::new(config.wallpaper.clone());
-
-        // Build widgets from config
-        let mut widgets: Vec<Box<dyn Widget>> = Vec::new();
-        let accent = Rgba::from_hex(&config.accent_color);
-
-        for widget_cfg in &config.widgets {
-            match widget_cfg.kind.as_str() {
-                "clock" => {
-                    widgets.push(Box::new(ClockWidget::new(accent, config.font_size)));
-                }
-                "launcher" => {
-                    widgets.push(Box::new(LauncherWidget::new(accent.with_alpha(180))));
-                }
-                _ => log::warn!("Unknown widget kind: {}", widget_cfg.kind),
-            }
-        }
-
-        // If no widgets configured, add defaults
-        if widgets.is_empty() {
-            widgets.push(Box::new(LauncherWidget::new(accent.with_alpha(180))));
-            widgets.push(Box::new(ClockWidget::new(accent, config.font_size)));
-        }
-
-        Ok(Shell {
-            config,
-            renderer,
-            wallpaper_mgr,
-            widgets,
+        Ok(Self {
+            ui: Ui::new(config),
+            running: true,
+            compositor: None,
+            layer_shell: None,
+            layer_shell_version: 0,
+            shm: None,
+            seat: None,
+            surface: None,
+            layer_surface: None,
+            pointer: None,
+            keyboard: None,
+            buffer: None,
+            retired_buffers: Vec::new(),
+            frame_callback: None,
+            configured: false,
+            configured_width: 1920,
+            configured_height: 40,
+            pointer_x: -1.0,
+            pointer_y: -1.0,
         })
     }
 
     pub fn run(&mut self) -> Result<()> {
-        log::info!("Starting Aegis-shell...");
-        log::info!("Bar height: {}px", self.config.bar_height);
-        log::info!("Widgets: {}", self.widgets.len());
-
-        // Try to get wallpaper (may download)
-        match self.wallpaper_mgr.get_wallpaper() {
-            Ok(path) => log::info!("Wallpaper: {:?}", path),
-            Err(e) => log::warn!("Could not load wallpaper: {}", e),
-        }
-
-        // Check if Wayland is available
-        if std::env::var("WAYLAND_DISPLAY").is_err() && std::env::var("WAYLAND_SOCKET").is_err() {
-            log::warn!("No Wayland display found. Running in demo mode.");
+        log::info!("starting Aegis-shell");
+        if std::env::var_os("WAYLAND_DISPLAY").is_none()
+            && std::env::var_os("WAYLAND_SOCKET").is_none()
+        {
+            log::warn!("no Wayland display found; rendering demo images instead");
             return self.run_demo();
         }
 
-        log::info!("Wayland display detected: {:?}", std::env::var("WAYLAND_DISPLAY"));
-        log::info!("Aegis-shell initialized successfully");
-        log::info!("Memory target: < 60 MB RAM");
+        let connection = Connection::connect_to_env().context("failed to connect to Wayland")?;
+        let wallpaper_config = self.ui.config.wallpaper.clone();
+        std::thread::spawn(move || {
+            let manager = WallpaperManager::new(wallpaper_config);
+            if let Ok(path) = manager.get_wallpaper() {
+                log::info!("wallpaper ready: {:?}", path);
+                if let Err(error) = WallpaperManager::apply_with_swww(&path) {
+                    log::info!("wallpaper not applied: {error:#}");
+                }
+            }
+        });
+        let mut event_queue = connection.new_event_queue();
+        let qh = event_queue.handle();
+        connection.display().get_registry(&qh, ());
+        event_queue.roundtrip(self)?;
+        if self.compositor.is_none() || self.shm.is_none() || self.layer_shell.is_none() {
+            anyhow::bail!(
+                "compositor is missing wl_compositor, wl_shm or zwlr_layer_shell_v1; Aegis-shell requires Niri layer-shell support"
+            );
+        }
 
-        // In a full implementation, this would:
-        // 1. Connect to Wayland via wayland-client
-        // 2. Bind zwlr_layer_shell_v1 (supported by Niri)
-        // 3. Create a layer surface on the top/bottom
-        // 4. Run the event loop with frame rendering
-        //
-        // For this lightweight MVP, we initialize the structure
-        // and log the ready state.
-
-        self.run_demo()
-    }
-
-    /// Demo mode: render a few frames to show the bar
-    fn run_demo(&mut self) -> Result<()> {
-        log::info!("Running in demo mode (no Wayland connection)");
-
-        let width = 1920u32;
-        let height = self.config.bar_height;
-        self.renderer.resize(width, height);
-
-        // Render one frame
-        self.render_frame(width, height);
-
-        log::info!("Demo frame rendered");
-        log::info!("To use with Niri, run under a Wayland session");
-        log::info!("Config file: ~/.config/aegis-shell/config.toml");
-
+        while self.running && !self.ui.quit {
+            event_queue.blocking_dispatch(self)?;
+        }
         Ok(())
     }
 
-    /// Render a single frame of the bar
-    fn render_frame(&mut self, width: u32, height: u32) {
-        // Background: dark semi-transparent
-        self.renderer.clear(Rgba { r: 18, g: 18, b: 28, a: 230 });
+    pub fn run_demo(&mut self) -> Result<()> {
+        self.ui.sync_surface_size(1200);
+        self.ui.render();
+        self.ui
+            .renderer()
+            .save_png("/tmp/aegis-shell-bar.png")
+            .map_err(anyhow::Error::msg)?;
 
-        // Accent line at bottom
-        let accent = Rgba::from_hex(&self.config.accent_color);
-        self.renderer
-            .fill_rect(0.0, (height - 2) as f32, width as f32, 2.0, accent);
+        self.ui.open_menu(Menu::Launcher);
+        self.ui.sync_surface_size(1200);
+        self.ui.render();
+        self.ui
+            .renderer()
+            .save_png("/tmp/aegis-shell-launcher.png")
+            .map_err(anyhow::Error::msg)?;
 
-        // Layout widgets
-        let mut x_pos = 8.0f32;
-        let mut center_widgets: Vec<&Box<dyn Widget>> = Vec::new();
-        let mut right_widgets: Vec<&Box<dyn Widget>> = Vec::new();
+        self.ui.open_menu(Menu::Settings);
+        self.ui.sync_surface_size(1200);
+        self.ui.render();
+        self.ui
+            .renderer()
+            .save_png("/tmp/aegis-shell-settings.png")
+            .map_err(anyhow::Error::msg)?;
 
-        // Sort widgets by position
-        for (i, widget_cfg) in self.config.widgets.iter().enumerate() {
-            if i < self.widgets.len() {
-                match widget_cfg.position {
-                    WidgetPosition::Left => {
-                        let w = &self.widgets[i];
-                        w.render(&mut self.renderer, x_pos, 0.0, 40.0, height as f32);
-                        x_pos += w.width() + 4.0;
-                    }
-                    WidgetPosition::Center => center_widgets.push(&self.widgets[i]),
-                    WidgetPosition::Right => right_widgets.push(&self.widgets[i]),
-                }
+        log::info!("demo images written to /tmp/aegis-shell-*.png");
+        Ok(())
+    }
+
+    fn maybe_create_layer_surface(&mut self, qh: &QueueHandle<Self>) {
+        if self.surface.is_none() {
+            if let Some(compositor) = self.compositor.clone() {
+                let surface = compositor.create_surface(qh, ());
+                self.surface = Some(surface);
             }
         }
-
-        // If no widgets in config, use default layout
-        if self.config.widgets.is_empty() {
-            for widget in &self.widgets {
-                widget.render(&mut self.renderer, x_pos, 0.0, 40.0, height as f32);
-                x_pos += widget.width() + 4.0;
+        if self.layer_surface.is_none() {
+            if let (Some(layer_shell), Some(surface)) =
+                (self.layer_shell.clone(), self.surface.clone())
+            {
+                let layer_surface = layer_shell.get_layer_surface(
+                    &surface,
+                    None,
+                    zwlr_layer_shell_v1::Layer::Top,
+                    "aegis-shell".to_string(),
+                    qh,
+                    (),
+                );
+                self.layer_surface = Some(layer_surface);
+                surface.commit();
             }
         }
+    }
 
-        // Center widgets (clock)
-        if !center_widgets.is_empty() {
-            let total_width: f32 = center_widgets.iter().map(|w| w.width()).sum();
-            let mut cx = (width as f32 - total_width) / 2.0;
-            for widget in center_widgets {
-                widget.render(&mut self.renderer, cx, 0.0, widget.width(), height as f32);
-                cx += widget.width() + 4.0;
+    fn apply_layout(&mut self, qh: &QueueHandle<Self>) {
+        let Some(layer_surface) = self.layer_surface.clone() else {
+            return;
+        };
+        let height = self.ui.surface_height();
+        layer_surface.set_size(0, height);
+        let anchor = match self.ui.config.bar_position {
+            BarPosition::Top => Anchor::Top | Anchor::Left | Anchor::Right,
+            BarPosition::Bottom => Anchor::Bottom | Anchor::Left | Anchor::Right,
+        };
+        layer_surface.set_anchor(anchor);
+        layer_surface.set_exclusive_zone(self.ui.bar_height() as i32);
+        let interactivity = if !self.ui.menu_is_open() {
+            KeyboardInteractivity::None
+        } else if self.layer_shell_version >= 4 {
+            KeyboardInteractivity::OnDemand
+        } else {
+            KeyboardInteractivity::Exclusive
+        };
+        layer_surface.set_keyboard_interactivity(interactivity);
+
+        if let (Some(compositor), Some(surface)) = (self.compositor.clone(), self.surface.clone()) {
+            let region = compositor.create_region(qh, ());
+            for rect in self.ui.input_rects() {
+                region.add(
+                    rect.x.max(0.0) as i32,
+                    rect.y.max(0.0) as i32,
+                    rect.w.max(1.0) as i32,
+                    rect.h.max(1.0) as i32,
+                );
+            }
+            surface.set_input_region(Some(&region));
+            region.destroy();
+        }
+    }
+
+    fn create_buffer(&mut self, qh: &QueueHandle<Self>) -> Result<wl_buffer::WlBuffer> {
+        let renderer = self.ui.renderer();
+        let width = renderer.width();
+        let height = renderer.height();
+        let size = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|pixels| pixels.checked_mul(4))
+            .context("shell surface is too large")?;
+        let mut file = tempfile::tempfile().context("failed to create shared memory file")?;
+        file.set_len(size as u64)?;
+        {
+            let mut writer = BufWriter::new(&mut file);
+            renderer.write_shm_rgba(&mut writer)?;
+            writer.flush()?;
+        }
+        let shm = self.shm.clone().context("wl_shm is not available")?;
+        let pool = shm.create_pool(file.as_fd(), size as i32, qh, ());
+        let buffer = pool.create_buffer(
+            0,
+            width as i32,
+            height as i32,
+            (width * 4) as i32,
+            wl_shm::Format::Argb8888,
+            qh,
+            (),
+        );
+        pool.destroy();
+        Ok(buffer)
+    }
+
+    fn request_frame_callback(&mut self, qh: &QueueHandle<Self>) {
+        if self.frame_callback.is_none() {
+            if let Some(surface) = self.surface.clone() {
+                self.frame_callback = Some(surface.frame(qh, ()));
             }
         }
+    }
 
-        log::debug!("Frame rendered: {}x{}", width, height);
+    fn render_frame(&mut self, qh: &QueueHandle<Self>) {
+        if !self.configured {
+            return;
+        }
+        let result = (|| -> Result<()> {
+            let width = self.configured_width.max(1);
+            self.ui.sync_surface_size(width);
+            self.apply_layout(qh);
+            self.ui.render();
+            let buffer = self.create_buffer(qh)?;
+            let surface = self.surface.clone().context("wl_surface is missing")?;
+            let height = self.ui.renderer().height();
+            surface.attach(Some(&buffer), 0, 0);
+            surface.damage(0, 0, width as i32, height as i32);
+            surface.commit();
+            if let Some(previous) = self.buffer.replace(buffer) {
+                self.retired_buffers.push(previous);
+            }
+            while self.retired_buffers.len() > 8 {
+                let old = self.retired_buffers.remove(0);
+                old.destroy();
+            }
+            self.request_frame_callback(qh);
+            Ok(())
+        })();
+        if let Err(error) = result {
+            log::error!("failed to render shell frame: {error:#}");
+            self.running = false;
+        }
     }
 }
+
+impl Dispatch<wl_registry::WlRegistry, ()> for Shell {
+    fn event(
+        state: &mut Self,
+        registry: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = event
+        {
+            match interface.as_str() {
+                "wl_compositor" => {
+                    state.compositor = Some(registry.bind(name, version.min(4), qh, ()));
+                }
+                "wl_shm" => {
+                    state.shm = Some(registry.bind(name, 1, qh, ()));
+                }
+                "zwlr_layer_shell_v1" => {
+                    state.layer_shell_version = version.min(4);
+                    state.layer_shell = Some(registry.bind(name, version.min(4), qh, ()));
+                }
+                "wl_seat" => {
+                    if state.seat.is_none() {
+                        state.seat = Some(registry.bind(name, 1, qh, ()));
+                    }
+                }
+                _ => {}
+            }
+            state.maybe_create_layer_surface(qh);
+        }
+    }
+}
+
+impl Dispatch<ZwlrLayerSurfaceV1, ()> for Shell {
+    fn event(
+        state: &mut Self,
+        layer_surface: &ZwlrLayerSurfaceV1,
+        event: zwlr_layer_surface_v1::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwlr_layer_surface_v1::Event::Configure {
+                serial,
+                width,
+                height,
+                ..
+            } => {
+                layer_surface.ack_configure(serial);
+                state.configured_width = if width == 0 { 1920 } else { width };
+                state.configured_height = height;
+                state.configured = true;
+                log::info!(
+                    "layer surface configured: {}x{} (requested height {})",
+                    state.configured_width,
+                    state.configured_height,
+                    state.ui.surface_height()
+                );
+                state.render_frame(qh);
+            }
+            zwlr_layer_surface_v1::Event::Closed => {
+                state.running = false;
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_seat::WlSeat, ()> for Shell {
+    fn event(
+        state: &mut Self,
+        seat: &wl_seat::WlSeat,
+        event: wl_seat::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_seat::Event::Capabilities {
+            capabilities: WEnum::Value(capabilities),
+        } = event
+        {
+            if capabilities.contains(wl_seat::Capability::Pointer) && state.pointer.is_none() {
+                state.pointer = Some(seat.get_pointer(qh, ()));
+            }
+            if capabilities.contains(wl_seat::Capability::Keyboard) && state.keyboard.is_none() {
+                state.keyboard = Some(seat.get_keyboard(qh, ()));
+            }
+        }
+    }
+}
+
+impl Dispatch<wl_pointer::WlPointer, ()> for Shell {
+    fn event(
+        state: &mut Self,
+        _: &wl_pointer::WlPointer,
+        event: wl_pointer::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_pointer::Event::Enter {
+                surface_x,
+                surface_y,
+                ..
+            } => {
+                state.pointer_x = surface_x;
+                state.pointer_y = surface_y;
+                if state.ui.set_pointer(surface_x, surface_y) {
+                    state.render_frame(qh);
+                }
+            }
+            wl_pointer::Event::Motion {
+                surface_x,
+                surface_y,
+                ..
+            } => {
+                state.pointer_x = surface_x;
+                state.pointer_y = surface_y;
+                if state.ui.set_pointer(surface_x, surface_y) {
+                    state.render_frame(qh);
+                }
+            }
+            wl_pointer::Event::Button {
+                button,
+                state: WEnum::Value(wl_pointer::ButtonState::Pressed),
+                ..
+            } if button == 0x110 => {
+                state.ui.handle_click(state.pointer_x, state.pointer_y);
+                if !state.ui.quit {
+                    state.render_frame(qh);
+                }
+            }
+            wl_pointer::Event::Leave { .. } => {}
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_keyboard::WlKeyboard, ()> for Shell {
+    fn event(
+        state: &mut Self,
+        _: &wl_keyboard::WlKeyboard,
+        event: wl_keyboard::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_keyboard::Event::Key {
+            key,
+            state: WEnum::Value(wl_keyboard::KeyState::Pressed),
+            ..
+        } = event
+        {
+            state.ui.handle_key(key);
+            if !state.ui.quit {
+                state.render_frame(qh);
+            }
+        }
+    }
+}
+
+impl Dispatch<wl_callback::WlCallback, ()> for Shell {
+    fn event(
+        state: &mut Self,
+        _: &wl_callback::WlCallback,
+        event: wl_callback::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_callback::Event::Done { .. } = event {
+            state.frame_callback = None;
+            if state.ui.tick() {
+                state.render_frame(qh);
+            } else {
+                state.request_frame_callback(qh);
+            }
+        }
+    }
+}
+
+impl Dispatch<wl_buffer::WlBuffer, ()> for Shell {
+    fn event(
+        state: &mut Self,
+        buffer: &wl_buffer::WlBuffer,
+        event: wl_buffer::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_buffer::Event::Release = event {
+            let id = buffer.id();
+            buffer.destroy();
+            state.retired_buffers.retain(|item| item.id() != id);
+            if state.buffer.as_ref().map(|item| item.id()) == Some(id) {
+                state.buffer = None;
+            }
+        }
+    }
+}
+
+delegate_noop!(Shell: ignore wl_compositor::WlCompositor);
+delegate_noop!(Shell: ignore wl_surface::WlSurface);
+delegate_noop!(Shell: ignore wl_shm::WlShm);
+delegate_noop!(Shell: ignore wl_shm_pool::WlShmPool);
+delegate_noop!(Shell: ignore wl_region::WlRegion);
+delegate_noop!(Shell: ignore ZwlrLayerShellV1);

@@ -28,7 +28,7 @@ pub struct Config {
     pub accent_color: String,
 }
 
-#[derive(Debug, Deserialize, Serialize, Clone, Default)]
+#[derive(Debug, Deserialize, Serialize, Clone, Default, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum BarPosition {
     #[default]
@@ -65,7 +65,7 @@ pub struct WallpaperConfig {
 }
 
 fn default_bar_height() -> u32 {
-    32
+    48
 }
 fn default_bar_position() -> BarPosition {
     BarPosition::Top
@@ -97,11 +97,15 @@ fn default_cache_dir() -> PathBuf {
 }
 
 impl Config {
-    pub fn load() -> Result<Self> {
-        let config_path = dirs::config_dir()
+    pub fn path() -> PathBuf {
+        dirs::config_dir()
             .unwrap_or_else(|| PathBuf::from("/tmp"))
             .join("aegis-shell")
-            .join("config.toml");
+            .join("config.toml")
+    }
+
+    pub fn load() -> Result<Self> {
+        let config_path = Self::path();
 
         if config_path.exists() {
             let content = std::fs::read_to_string(&config_path)?;
@@ -113,12 +117,16 @@ impl Config {
                 bar_position: BarPosition::Top,
                 widgets: vec![
                     WidgetConfig {
+                        kind: "launcher".to_string(),
+                        position: WidgetPosition::Left,
+                    },
+                    WidgetConfig {
                         kind: "clock".to_string(),
                         position: WidgetPosition::Center,
                     },
                     WidgetConfig {
-                        kind: "launcher".to_string(),
-                        position: WidgetPosition::Left,
+                        kind: "settings".to_string(),
+                        position: WidgetPosition::Right,
                     },
                 ],
                 launcher_enabled: true,
@@ -127,13 +135,18 @@ impl Config {
                 accent_color: default_accent_color(),
             };
 
-            if let Some(parent) = config_path.parent() {
-                std::fs::create_dir_all(parent)?;
-                let toml_str = toml::to_string_pretty(&config)?;
-                std::fs::write(&config_path, toml_str)?;
-            }
-
+            config.save()?;
             Ok(config)
         }
+    }
+
+    pub fn save(&self) -> Result<()> {
+        let config_path = Self::path();
+        if let Some(parent) = config_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let content = toml::to_string_pretty(self)?;
+        std::fs::write(config_path, content)?;
+        Ok(())
     }
 }
