@@ -41,6 +41,17 @@ impl Rgba {
     pub fn with_alpha(&self, alpha: u8) -> Self {
         Self::new(self.r, self.g, self.b, alpha)
     }
+
+    pub fn lerp(&self, other: &Rgba, amount: f32) -> Self {
+        let t = amount.clamp(0.0, 1.0);
+        let blend = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * t).round() as u8;
+        Self::new(
+            blend(self.r, other.r),
+            blend(self.g, other.g),
+            blend(self.b, other.b),
+            blend(self.a, other.a),
+        )
+    }
 }
 
 pub struct Renderer {
@@ -103,6 +114,48 @@ impl Renderer {
             paint.set_color(color.to_color());
             self.pixmap
                 .fill_rect(rect, &paint, Transform::identity(), None);
+        }
+    }
+
+    pub fn fill_vertical_gradient(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        top: Rgba,
+        bottom: Rgba,
+    ) {
+        let rows = h.max(1.0) as i32;
+        for row in 0..rows {
+            let amount = if rows == 1 {
+                0.0
+            } else {
+                row as f32 / (rows - 1) as f32
+            };
+            self.fill_rect(x, y + row as f32, w, 1.0, top.lerp(&bottom, amount));
+        }
+    }
+
+    pub fn draw_stars(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        seed: u32,
+        count: usize,
+        color: Rgba,
+    ) {
+        let mut state = seed;
+        for _ in 0..count {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let px = x + (state as f32 / u32::MAX as f32) * w;
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let py = y + (state as f32 / u32::MAX as f32) * h;
+            let alpha = 35 + (state % 120) as u8;
+            let size = if state % 19 == 0 { 2.0 } else { 1.0 };
+            self.fill_rect(px, py, size, size, color.with_alpha(alpha));
         }
     }
 

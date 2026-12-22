@@ -1,7 +1,8 @@
 //! Wallpaper download and cache management with a small memory footprint.
 
 use anyhow::{Context, Result};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::config::WallpaperConfig;
@@ -75,6 +76,19 @@ impl WallpaperManager {
             .and_then(|modified| modified.elapsed().ok())
             .map(|age| age.as_secs() < 86_400)
             .unwrap_or(false)
+    }
+
+    pub fn apply_with_swww(path: &Path) -> Result<()> {
+        let output = Command::new("swww")
+            .arg("img")
+            .arg(path)
+            .output()
+            .context("swww is required to display the wallpaper")?;
+        if !output.status.success() {
+            let error = String::from_utf8_lossy(&output.stderr);
+            anyhow::bail!("swww failed: {}", error.trim());
+        }
+        Ok(())
     }
 
     pub fn list_cached_public(&self) -> Vec<PathBuf> {

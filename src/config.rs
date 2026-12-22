@@ -65,7 +65,7 @@ pub struct WallpaperConfig {
 }
 
 fn default_bar_height() -> u32 {
-    40
+    48
 }
 fn default_bar_position() -> BarPosition {
     BarPosition::Top

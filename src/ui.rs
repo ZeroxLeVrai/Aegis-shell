@@ -498,24 +498,37 @@ impl Ui {
             .and_then(|path| wallpapers.iter().position(|item| item == path))
             .map(|index| (index + 1) % wallpapers.len())
             .unwrap_or(0);
-        self.config.wallpaper.path = Some(wallpapers[next].clone());
+        let path = wallpapers[next].clone();
+        self.config.wallpaper.path = Some(path.clone());
         if let Err(error) = self.config.save() {
             self.set_status(format!("Config: {error}"));
             return;
         }
-        self.set_status("Wallpaper changé".to_string());
+        match WallpaperManager::apply_with_swww(&path) {
+            Ok(()) => self.set_status("Wallpaper changé".to_string()),
+            Err(error) => {
+                log::warn!("wallpaper not applied: {error:#}");
+                self.set_status("Wallpaper : installe swww".to_string());
+            }
+        }
     }
 
     fn download_wallpaper(&mut self) {
         let manager = WallpaperManager::new(self.config.wallpaper.clone());
         match manager.download_now() {
             Ok(path) => {
-                self.config.wallpaper.path = Some(path);
+                self.config.wallpaper.path = Some(path.clone());
                 if let Err(error) = self.config.save() {
                     self.set_status(format!("Config: {error}"));
                     return;
                 }
-                self.set_status("Wallpaper téléchargé".to_string());
+                match WallpaperManager::apply_with_swww(&path) {
+                    Ok(()) => self.set_status("Wallpaper téléchargé".to_string()),
+                    Err(error) => {
+                        log::warn!("wallpaper not applied: {error:#}");
+                        self.set_status("Wallpaper : installe swww".to_string());
+                    }
+                }
             }
             Err(error) => self.set_status(format!("Wallpaper: {error}")),
         }
@@ -545,15 +558,29 @@ impl Ui {
         let surface_height = self.renderer.height();
         let bar_height = self.bar_height();
         let accent = Rgba::from_hex(&self.config.accent_color);
-        let background = Rgba::new(15, 18, 28, 238);
         let panel_background = Rgba::new(20, 24, 38, 248);
         let text = Rgba::new(235, 240, 250, 255);
         let dim = Rgba::new(145, 158, 180, 255);
 
         self.renderer.clear(Rgba::new(0, 0, 0, 0));
         let bar = self.bar_rect();
-        self.renderer
-            .fill_rect(bar.x, bar.y, bar.w, bar.h, background);
+        self.renderer.fill_vertical_gradient(
+            bar.x,
+            bar.y,
+            bar.w,
+            bar.h,
+            Rgba::new(25, 30, 52, 245),
+            Rgba::new(10, 12, 22, 245),
+        );
+        self.renderer.draw_stars(
+            bar.x,
+            bar.y,
+            bar.w,
+            bar.h,
+            0xA641_5E11,
+            55,
+            Rgba::new(170, 195, 255, 255),
+        );
         self.renderer.fill_rect(
             bar.x,
             bar.y,
@@ -587,24 +614,40 @@ impl Ui {
                 .draw_text(label, x, bar.y + (bar.h - 16.0) / 2.0, 2, dim);
         }
 
-        let center_text = if self.status_until.is_some() && !self.status.is_empty() {
-            self.status.clone()
+        let status_active = self.status_until.is_some() && !self.status.is_empty();
+        let status = if status_active {
+            Some(self.status.clone())
         } else {
-            Local::now().format("%H:%M:%S").to_string()
-        };
-        let center_color = if self.status_until.is_some() && !self.status.is_empty() {
-            accent
-        } else {
-            text
+            None
         };
         if bar.w > 360.0 {
-            self.renderer.draw_text_centered(
-                &center_text,
-                bar.w / 2.0,
-                bar.y + (bar.h - 16.0) / 2.0,
-                2,
-                center_color,
-            );
+            if let Some(status) = status {
+                self.renderer.draw_text_centered(
+                    &status,
+                    bar.w / 2.0,
+                    bar.y + (bar.h - 16.0) / 2.0,
+                    2,
+                    accent,
+                );
+            } else {
+                let now = Local::now();
+                let time = now.format("%H:%M:%S").to_string();
+                if bar.h >= 44.0 && bar.w > 600.0 {
+                    self.renderer
+                        .draw_text_centered(&time, bar.w / 2.0, bar.y + 5.0, 2, text);
+                    let date = now.format("%d/%m/%Y").to_string();
+                    self.renderer
+                        .draw_text_centered(&date, bar.w / 2.0, bar.y + 29.0, 1, dim);
+                } else {
+                    self.renderer.draw_text_centered(
+                        &time,
+                        bar.w / 2.0,
+                        bar.y + (bar.h - 16.0) / 2.0,
+                        2,
+                        text,
+                    );
+                }
+            }
         }
 
         if self.menu_is_open() {
@@ -621,6 +664,14 @@ impl Ui {
         } else {
             accent.with_alpha(75)
         };
+        self.renderer.fill_rounded_rect(
+            rect.x - 3.0,
+            rect.y - 3.0,
+            rect.w + 6.0,
+            rect.h + 6.0,
+            12.0,
+            accent.with_alpha(25),
+        );
         self.renderer
             .fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, 9.0, color);
         let icon_color = if active {
@@ -653,6 +704,14 @@ impl Ui {
         } else {
             accent.with_alpha(75)
         };
+        self.renderer.fill_rounded_rect(
+            rect.x - 3.0,
+            rect.y - 3.0,
+            rect.w + 6.0,
+            rect.h + 6.0,
+            12.0,
+            accent.with_alpha(25),
+        );
         self.renderer
             .fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, 9.0, color);
         let icon_color = if active {
@@ -717,6 +776,18 @@ impl Ui {
             13.0,
             background,
         );
+        self.renderer.draw_stars(
+            panel.x + 8.0,
+            panel.y + 8.0,
+            (panel.w - 16.0).max(0.0),
+            (panel.h - 16.0).max(0.0),
+            match self.menu {
+                Menu::Launcher => 0xA11_1A35,
+                _ => 0xB22_2B47,
+            },
+            42,
+            Rgba::new(170, 195, 255, 255),
+        );
 
         let title = match self.menu {
             Menu::Launcher => "Applications",
@@ -730,6 +801,16 @@ impl Ui {
             2,
             text,
         );
+        if panel.w > 300.0 {
+            let clock = Local::now().format("%H:%M").to_string();
+            let cx = panel.x + panel.w - 42.0;
+            let cy = panel.y + 26.0;
+            self.renderer
+                .fill_circle(cx, cy, 18.0, accent.with_alpha(190));
+            self.renderer.fill_circle(cx, cy, 15.0, background);
+            self.renderer
+                .draw_text_centered(&clock, cx, cy - 4.0, 1, text);
+        }
         self.renderer.fill_rect(
             panel.x + PANEL_PADDING,
             panel.y + PANEL_HEADER_HEIGHT - 8.0,

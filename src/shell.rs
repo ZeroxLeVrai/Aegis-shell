@@ -14,7 +14,7 @@ use wayland_client::{
         wl_buffer, wl_callback, wl_compositor, wl_keyboard, wl_pointer, wl_region, wl_registry,
         wl_seat, wl_shm, wl_shm_pool, wl_surface,
     },
-    Connection, Dispatch, QueueHandle, WEnum,
+    Connection, Dispatch, Proxy, QueueHandle, WEnum,
 };
 use wayland_protocols_wlr::layer_shell::v1::client::{
     zwlr_layer_shell_v1::{self, ZwlrLayerShellV1},
@@ -30,6 +30,7 @@ pub struct Shell {
     running: bool,
     compositor: Option<wl_compositor::WlCompositor>,
     layer_shell: Option<ZwlrLayerShellV1>,
+    layer_shell_version: u32,
     shm: Option<wl_shm::WlShm>,
     seat: Option<wl_seat::WlSeat>,
     surface: Option<wl_surface::WlSurface>,
@@ -37,7 +38,7 @@ pub struct Shell {
     pointer: Option<wl_pointer::WlPointer>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
     buffer: Option<wl_buffer::WlBuffer>,
-    previous_buffer: Option<wl_buffer::WlBuffer>,
+    retired_buffers: Vec<wl_buffer::WlBuffer>,
     frame_callback: Option<wl_callback::WlCallback>,
     configured: bool,
     configured_width: u32,
@@ -53,6 +54,7 @@ impl Shell {
             running: true,
             compositor: None,
             layer_shell: None,
+            layer_shell_version: 0,
             shm: None,
             seat: None,
             surface: None,
@@ -60,7 +62,7 @@ impl Shell {
             pointer: None,
             keyboard: None,
             buffer: None,
-            previous_buffer: None,
+            retired_buffers: Vec::new(),
             frame_callback: None,
             configured: false,
             configured_width: 1920,
@@ -85,11 +87,20 @@ impl Shell {
             let manager = WallpaperManager::new(wallpaper_config);
             if let Ok(path) = manager.get_wallpaper() {
                 log::info!("wallpaper ready: {:?}", path);
+                if let Err(error) = WallpaperManager::apply_with_swww(&path) {
+                    log::info!("wallpaper not applied: {error:#}");
+                }
             }
         });
         let mut event_queue = connection.new_event_queue();
         let qh = event_queue.handle();
         connection.display().get_registry(&qh, ());
+        event_queue.roundtrip(self)?;
+        if self.compositor.is_none() || self.shm.is_none() || self.layer_shell.is_none() {
+            anyhow::bail!(
+                "compositor is missing wl_compositor, wl_shm or zwlr_layer_shell_v1; Aegis-shell requires Niri layer-shell support"
+            );
+        }
 
         while self.running && !self.ui.quit {
             event_queue.blocking_dispatch(self)?;
@@ -162,10 +173,12 @@ impl Shell {
         };
         layer_surface.set_anchor(anchor);
         layer_surface.set_exclusive_zone(self.ui.bar_height() as i32);
-        let interactivity = if self.ui.menu_is_open() {
-            KeyboardInteractivity::Exclusive
-        } else {
+        let interactivity = if !self.ui.menu_is_open() {
             KeyboardInteractivity::None
+        } else if self.layer_shell_version >= 4 {
+            KeyboardInteractivity::OnDemand
+        } else {
+            KeyboardInteractivity::Exclusive
         };
         layer_surface.set_keyboard_interactivity(interactivity);
 
@@ -237,10 +250,13 @@ impl Shell {
             surface.attach(Some(&buffer), 0, 0);
             surface.damage(0, 0, width as i32, height as i32);
             surface.commit();
-            if let Some(previous) = self.previous_buffer.take() {
-                previous.destroy();
+            if let Some(previous) = self.buffer.replace(buffer) {
+                self.retired_buffers.push(previous);
             }
-            self.previous_buffer = self.buffer.replace(buffer);
+            while self.retired_buffers.len() > 8 {
+                let old = self.retired_buffers.remove(0);
+                old.destroy();
+            }
             self.request_frame_callback(qh);
             Ok(())
         })();
@@ -274,6 +290,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Shell {
                     state.shm = Some(registry.bind(name, 1, qh, ()));
                 }
                 "zwlr_layer_shell_v1" => {
+                    state.layer_shell_version = version.min(4);
                     state.layer_shell = Some(registry.bind(name, version.min(4), qh, ()));
                 }
                 "wl_seat" => {
@@ -364,7 +381,9 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Shell {
             } => {
                 state.pointer_x = surface_x;
                 state.pointer_y = surface_y;
-                state.ui.set_pointer(surface_x, surface_y);
+                if state.ui.set_pointer(surface_x, surface_y) {
+                    state.render_frame(qh);
+                }
             }
             wl_pointer::Event::Motion {
                 surface_x,
@@ -436,10 +455,29 @@ impl Dispatch<wl_callback::WlCallback, ()> for Shell {
     }
 }
 
+impl Dispatch<wl_buffer::WlBuffer, ()> for Shell {
+    fn event(
+        state: &mut Self,
+        buffer: &wl_buffer::WlBuffer,
+        event: wl_buffer::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_buffer::Event::Release = event {
+            let id = buffer.id();
+            buffer.destroy();
+            state.retired_buffers.retain(|item| item.id() != id);
+            if state.buffer.as_ref().map(|item| item.id()) == Some(id) {
+                state.buffer = None;
+            }
+        }
+    }
+}
+
 delegate_noop!(Shell: ignore wl_compositor::WlCompositor);
 delegate_noop!(Shell: ignore wl_surface::WlSurface);
 delegate_noop!(Shell: ignore wl_shm::WlShm);
 delegate_noop!(Shell: ignore wl_shm_pool::WlShmPool);
-delegate_noop!(Shell: ignore wl_buffer::WlBuffer);
 delegate_noop!(Shell: ignore wl_region::WlRegion);
 delegate_noop!(Shell: ignore ZwlrLayerShellV1);

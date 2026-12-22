@@ -5,11 +5,12 @@ Designed for old or weak hardware with a target of **under 60 MB RAM**.
 
 ## Features
 
-- Top or bottom bar with a live clock
+- Top or bottom bar with a live clock and date
+- Space-inspired gradients, stars, glows and rounded dropdown panels
 - Application launcher dropdown with terminal, browser, files and editor entries
 - Settings dropdown for accent color, bar position and wallpapers
 - Mouse and keyboard navigation
-- Wallpaper download and local cache
+- Wallpaper download and local cache; display through `swww` when installed
 - TOML configuration at `~/.config/aegis-shell/config.toml`
 - Pure CPU rendering with tiny-skia; no GPU, HTML or JavaScript required
 - Embedded IBM Plex Mono font for readable text
@@ -69,7 +70,7 @@ Keep the process alive for memory measurement:
 The default configuration is created at `~/.config/aegis-shell/config.toml`:
 
 ```toml
-bar_height = 40
+bar_height = 48
 bar_position = "top"
 launcher_enabled = true
 font_size = 14.0
@@ -96,7 +97,7 @@ download_url = "https://picsum.photos/1920/1080"
 
 - `cargo test`: navigation, bottom-bar layout and rendering smoke tests pass.
 - `cargo build --release`: clean build.
-- Release demo memory measurement: approximately **8.7 MB RSS**, **10 MB peak**.
+- Release demo memory measurement: approximately **8.8 MB RSS**, **10.4 MB peak**.
 - Demo images were inspected for the bar, launcher and settings menu.
 
 A live Niri session is still required to validate compositor-specific behavior.
